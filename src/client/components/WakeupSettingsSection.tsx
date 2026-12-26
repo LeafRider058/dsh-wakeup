@@ -12,6 +12,7 @@ import {
   type WakeupSettings,
 } from '../../shared/types.ts'
 import { wakeupClientStore } from '../api-client.ts'
+import { pickText, useWakeupLocale } from '../i18n.ts'
 import { ensureStyles } from '../styles.ts'
 import { QrCodeSvg } from './QrCodeSvg.tsx'
 
@@ -78,6 +79,7 @@ const PAIRING_MODE_TITLES: Record<string, string> = {
 }
 
 export function WakeupSettingsSection(): ReactNode {
+  const locale = useWakeupLocale()
   const snap = useSyncExternalStore(wakeupClientStore.subscribe, wakeupClientStore.getSnapshot)
   const [notice, setNotice] = useState<string | null>(null)
   const [pushNotice, setPushNotice] = useState<string | null>(null)
@@ -488,26 +490,63 @@ export function WakeupSettingsSection(): ReactNode {
         {meta.hint && <div className="dw-setting-desc">{meta.hint}</div>}
 
         {pushDraft.provider === 'ntfy' && (
-          <div className="dw-form-row">
-            <button
-              type="button"
-              className="dw-btn dw-btn-primary"
-              disabled={pairingBusy}
-              onClick={() => void runPairAction({ action: 'start_ntfy' }, '已生成 ntfy 扫码订阅二维码')}
-            >
-              {pairingBusy ? '生成中...' : '生成扫码订阅二维码'}
-            </button>
-            <button
-              type="button"
-              className="dw-btn"
-              disabled={pairingBusy}
-              onClick={() =>
-                void runPairAction({ action: 'start_ntfy', regenerate: true }, '已重新生成随机加密 ntfy 频道')
-              }
-            >
-              换一个随机频道
-            </button>
-          </div>
+          <>
+            <div className="dw-form-row">
+              <button
+                type="button"
+                className="dw-btn dw-btn-primary"
+                disabled={pairingBusy}
+                onClick={() =>
+                  void runPairAction(
+                    { action: 'start_ntfy' },
+                    pickText(locale, '已生成 ntfy 扫码订阅二维码', 'Generated ntfy QR code'),
+                  )
+                }
+              >
+                {pairingBusy
+                  ? pickText(locale, '生成中...', 'Generating...')
+                  : pickText(locale, '生成扫码订阅二维码', 'Generate Scan-to-Subscribe QR')}
+              </button>
+              <button
+                type="button"
+                className="dw-btn"
+                disabled={pairingBusy}
+                onClick={() =>
+                  void runPairAction(
+                    { action: 'start_ntfy', regenerate: true },
+                    pickText(locale, '已重新生成随机加密 ntfy 频道', 'Generated fresh encrypted ntfy topic'),
+                  )
+                }
+              >
+                {pickText(locale, '换一个随机频道', 'Rotate Topic')}
+              </button>
+            </div>
+            <div className="dw-checkbox-row">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={pushDraft.ntfyRemoteControl ?? true}
+                  onChange={(e) => {
+                    const next = { ...pushDraft, ntfyRemoteControl: e.target.checked }
+                    setPushDraft(next)
+                    void save(
+                      { push: next },
+                      e.target.checked
+                        ? pickText(locale, '已开启手机锁屏双向远程控制按钮', 'Enabled lockscreen remote action buttons')
+                        : pickText(locale, '已关闭手机锁屏远程控制按钮', 'Disabled lockscreen remote action buttons'),
+                    )
+                  }}
+                />
+                <span>
+                  {pickText(
+                    locale,
+                    `手机锁屏双向远程按钮（点击通知按钮即可批准继续/延后/暂停${snap.remoteControlConnected ? ' · 回执通道已连接' : ''}）`,
+                    `Lockscreen remote action buttons (Continue / Snooze / Pause via signed reply channel${snap.remoteControlConnected ? ' · Connected' : ''})`,
+                  )}
+                </span>
+              </label>
+            </div>
+          </>
         )}
 
         {pushDraft.provider === 'ntfy' && pairing && pairing.mode === 'ntfy' && (

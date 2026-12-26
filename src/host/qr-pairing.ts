@@ -45,12 +45,22 @@ export class QrPairingManager {
       ? savedNtfyUrl
       : `${base}/dsh-wakeup-${randomBytes(8).toString('hex')}`
 
+    const replyTopic = !opts?.regenerate && existing.ntfyReplyTopic?.trim()
+      ? existing.ntfyReplyTopic.trim()
+      : `dsh-wakeup-reply-${randomBytes(8).toString('hex')}`
+    const replySecret = !opts?.regenerate && existing.ntfyReplySecret?.trim()
+      ? existing.ntfyReplySecret.trim()
+      : randomBytes(16).toString('hex')
+
     this.deps.savePushConfig({
       enabled: true,
       provider: 'ntfy',
       webhookUrl: topicUrl,
       secretOrToken: existing.profiles?.ntfy?.secretOrToken ?? (existing.provider === 'ntfy' ? existing.secretOrToken : ''),
       chatId: '',
+      ntfyRemoteControl: existing.ntfyRemoteControl ?? true,
+      ntfyReplyTopic: replyTopic,
+      ntfyReplySecret: replySecret,
     })
 
     const session: PairingSessionView = {

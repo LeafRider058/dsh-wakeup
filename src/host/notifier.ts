@@ -2,6 +2,7 @@
 
 import { createHmac } from 'node:crypto'
 import type { PushNotificationConfig, TaskOutcome, WakeupTask } from '../shared/types.ts'
+import { buildNtfyActionsHeader } from './ntfy-remote.ts'
 
 export type PushEventKind = 'completed' | 'needs_human' | 'tripped' | 'wakeup' | 'test'
 
@@ -78,6 +79,10 @@ export function buildPushRequest(
       }
       if (config.secretOrToken.trim()) {
         ntfyHeaders.Authorization = `Bearer ${config.secretOrToken.trim()}`
+      }
+      const actionsHeader = buildNtfyActionsHeader(config, msg)
+      if (actionsHeader) {
+        ntfyHeaders.Actions = actionsHeader
       }
       return { url, init: { method: 'POST', headers: ntfyHeaders, body: msg.body } }
     }

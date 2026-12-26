@@ -171,6 +171,18 @@ function normalizePushConfig(
     secretOrToken,
     chatId,
     profiles,
+    ntfyRemoteControl:
+      typeof src.ntfyRemoteControl === 'boolean'
+        ? src.ntfyRemoteControl
+        : (base.ntfyRemoteControl ?? true),
+    ntfyReplyTopic:
+      typeof src.ntfyReplyTopic === 'string'
+        ? src.ntfyReplyTopic.trim()
+        : (base.ntfyReplyTopic ?? ''),
+    ntfyReplySecret:
+      typeof src.ntfyReplySecret === 'string'
+        ? src.ntfyReplySecret.trim()
+        : (base.ntfyReplySecret ?? ''),
     notifyOnCompleted: typeof src.notifyOnCompleted === 'boolean' ? src.notifyOnCompleted : base.notifyOnCompleted,
     notifyOnNeedsHuman: typeof src.notifyOnNeedsHuman === 'boolean' ? src.notifyOnNeedsHuman : base.notifyOnNeedsHuman,
     notifyOnTripped: typeof src.notifyOnTripped === 'boolean' ? src.notifyOnTripped : base.notifyOnTripped,

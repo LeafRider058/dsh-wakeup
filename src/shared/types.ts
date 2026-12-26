@@ -18,6 +18,7 @@ export type TaskStatus =
   | 'armed'
   | 'waking'
   | 'waiting_group'
+  | 'waiting_deps'
   | 'paused'
   | 'completed'
   | 'cancelled'
@@ -34,6 +35,8 @@ export type AutonomyLevel = 'observe_only' | 'auto_recover' | 'full_auto'
 
 export type GroupWaitFor = 'all' | 'any'
 
+export type DependencyPolicy = 'all_succeeded' | 'all_completed' | 'any_failed'
+
 export type TaskOutcome = 'succeeded' | 'failed' | 'needs_human'
 
 export type TriggerReasonKind =
@@ -41,12 +44,16 @@ export type TriggerReasonKind =
   | 'overdue_catchup'
   | 'manual'
   | 'webhook'
+  | 'inbox_signal'
   | 'pid_exit'
   | 'log_pattern'
   | 'file_watch'
   | 'stall_detect'
   | 'command'
   | 'http_poll'
+  | 'port_watch'
+  | 'dependency_ready'
+  | 'remote_action'
 
 export type TriggerSpec =
   | {
@@ -109,6 +116,16 @@ export type TriggerSpec =
       readonly flags?: string
       readonly jsonPath?: string
       readonly triggerOnChange?: boolean
+      readonly pollIntervalSec?: number
+      readonly timeoutSec?: number
+      readonly label?: string
+    }
+  | {
+      readonly id?: string
+      readonly type: 'port_watch'
+      readonly host?: string
+      readonly port: number
+      readonly condition: 'open' | 'closed'
       readonly pollIntervalSec?: number
       readonly timeoutSec?: number
       readonly label?: string
@@ -209,6 +226,8 @@ export interface WakeupTask {
   readonly autonomyLevel: AutonomyLevel
   readonly groupId?: string
   readonly groupWaitFor?: GroupWaitFor
+  readonly dependsOn?: readonly string[]
+  readonly dependencyPolicy?: DependencyPolicy
   readonly lastObservationFingerprint?: string
   readonly consecutiveNoProgress: number
   readonly maxNoProgressStreak: number
@@ -263,6 +282,9 @@ export interface PushNotificationConfig {
   readonly secretOrToken: string
   readonly chatId: string
   readonly profiles?: Partial<Record<PushProvider, PushChannelCredentials>>
+  readonly ntfyRemoteControl?: boolean
+  readonly ntfyReplyTopic?: string
+  readonly ntfyReplySecret?: string
   readonly notifyOnCompleted: boolean
   readonly notifyOnNeedsHuman: boolean
   readonly notifyOnTripped: boolean
@@ -271,10 +293,13 @@ export interface PushNotificationConfig {
 
 export const DEFAULT_PUSH_CONFIG: PushNotificationConfig = {
   enabled: false,
-  provider: 'feishu',
+  provider: 'ntfy',
   webhookUrl: '',
   secretOrToken: '',
   chatId: '',
+  ntfyRemoteControl: true,
+  ntfyReplyTopic: '',
+  ntfyReplySecret: '',
   notifyOnCompleted: true,
   notifyOnNeedsHuman: true,
   notifyOnTripped: true,
@@ -350,6 +375,8 @@ export interface ScheduleTaskInput {
   readonly autonomyLevel?: AutonomyLevel
   readonly groupId?: string
   readonly groupWaitFor?: GroupWaitFor
+  readonly dependsOn?: readonly string[]
+  readonly dependencyPolicy?: DependencyPolicy
   readonly maxNoProgressStreak?: number
   readonly triggers?: readonly TriggerSpec[]
   readonly progressTracker?: ProgressTrackerSpec
@@ -376,6 +403,8 @@ export interface UpdateTaskInput {
   readonly autonomyLevel?: AutonomyLevel
   readonly groupId?: string | null
   readonly groupWaitFor?: GroupWaitFor
+  readonly dependsOn?: readonly string[] | null
+  readonly dependencyPolicy?: DependencyPolicy
   readonly maxNoProgressStreak?: number
   readonly triggers?: readonly TriggerSpec[]
   readonly progressTracker?: ProgressTrackerSpec | null
@@ -390,6 +419,8 @@ export type HostWsMessage =
       readonly settings: WakeupSettings
       readonly keepAwakeActive?: boolean
       readonly inQuietHours?: boolean
+      readonly remoteControlConnected?: boolean
+      readonly inboxDir?: string
       readonly serverNow: number
     }
   | {

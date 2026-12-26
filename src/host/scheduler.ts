@@ -6,6 +6,7 @@ import { computeNextDelaySec, formatDurationSec, parseDurationSec, parseIsoMs } 
 import type {
   AutonomyLevel,
   BusyPolicy,
+  DependencyPolicy,
   GroupWaitFor,
   MetricPoint,
   MetricSnapshot,
@@ -308,12 +309,36 @@ export class WakeupScheduler {
 
     const triggers = input.triggers !== undefined ? [...input.triggers] : (existing?.triggers ?? [])
     const id = existing?.id ?? makeTaskId()
+
+    const rawDeps =
+      input.dependsOn !== undefined
+        ? [...new Set(input.dependsOn.map((d) => d.trim()).filter(Boolean))]
+        : (existing?.dependsOn ? [...existing.dependsOn] : [])
+    const dependsOn = rawDeps.length > 0 ? rawDeps : undefined
+    const dependencyPolicy: DependencyPolicy | undefined = dependsOn
+      ? (input.dependencyPolicy ?? existing?.dependencyPolicy ?? 'all_succeeded')
+      : undefined
+
+    if (dependsOn) {
+      if (dependsOn.includes(id)) {
+        throw new Error(`任务 ${id} 不能依赖自身`)
+      }
+      if (this.hasDependencyCycle(id, dependsOn)) {
+        throw new Error(`检测到循环依赖：任务 ${id} 的 dependsOn 形成了闭环`)
+      }
+    }
+
+    const depEval = dependsOn ? this.checkDependencyState(dependsOn, dependencyPolicy ?? 'all_succeeded') : 'ready'
+    const initialStatus = depEval === 'waiting' ? 'waiting_deps' : 'armed'
+
     const historyEntry: WakeupHistoryEntry = {
       at: nowMs,
       kind: existing ? 'rescheduled' : 'scheduled',
       summary: existing
         ? `接力续约：${formatDurationSec(effectiveDelaySec)} 后唤醒（第 ${wakeupCount + 1}/${maxWakeups} 轮）${noProgressNote}`
-        : `创建守望：${formatDurationSec(effectiveDelaySec)} 后唤醒（模式 ${mode}，权限 ${autonomyLevel}，上限 ${maxWakeups} 轮）`,
+        : initialStatus === 'waiting_deps'
+          ? `创建链式守望：等待前置依赖 [${dependsOn?.join(', ')}]（策略 ${dependencyPolicy}）`
+          : `创建守望：${formatDurationSec(effectiveDelaySec)} 后唤醒（模式 ${mode}，权限 ${autonomyLevel}，上限 ${maxWakeups} 轮）`,
     }
 
     const task: WakeupTask = {
@@ -323,14 +348,14 @@ export class WakeupScheduler {
       goal: goal || title,
       checkPlan,
       nextActionRules: input.nextActionRules ?? existing?.nextActionRules,
-      status: 'armed',
+      status: initialStatus,
       mode,
       ...(cronExpr ? { cronExpr } : {}),
       createdAt: existing?.createdAt ?? nowMs,
       updatedAt: nowMs,
       lastScheduledAt: nowMs,
       delaySec: effectiveDelaySec,
-      nextWakeAt: effectiveNextWakeAt,
+      nextWakeAt: initialStatus === 'waiting_deps' ? null : effectiveNextWakeAt,
       backoffFactor,
       maxIntervalSec,
       wakeupCount,
@@ -340,6 +365,7 @@ export class WakeupScheduler {
       missedPolicy,
       autonomyLevel,
       ...(groupId ? { groupId, groupWaitFor } : {}),
+      ...(dependsOn ? { dependsOn, dependencyPolicy } : {}),
       ...(lastObservationFingerprint ? { lastObservationFingerprint } : {}),
       consecutiveNoProgress,
       maxNoProgressStreak,
@@ -366,7 +392,9 @@ export class WakeupScheduler {
     }
 
     const saved = this.store.upsertTask(task)
-    this.armTimer(saved)
+    if (saved.status === 'armed') {
+      this.armTimer(saved)
+    }
     this.notifyArmedChanged()
     return saved
   }
@@ -589,6 +617,7 @@ export class WakeupScheduler {
     if (saved.groupId) {
       this.checkGroupBarrierAfterMemberFinished(saved)
     }
+    this.evaluateDependentTasks(saved)
     return saved
   }
 
@@ -610,6 +639,7 @@ export class WakeupScheduler {
     }
     const saved = this.store.upsertTask(cancelled)
     this.notifyArmedChanged()
+    this.evaluateDependentTasks(saved)
     return saved
   }
 
@@ -900,6 +930,7 @@ export class WakeupScheduler {
       })
       this.notifyArmedChanged()
       this.onTaskCompleted?.(tripped)
+      this.evaluateDependentTasks(tripped)
       return tripped
     }
 
@@ -1239,6 +1270,112 @@ export class WakeupScheduler {
       ? this.store.listTasks({ includeTerminal: false }).filter((t) => t.status === 'armed')
       : []
     this.onArmedTasksChanged(armed)
+  }
+
+  private hasDependencyCycle(taskId: string, deps: readonly string[]): boolean {
+    const visited = new Set<string>()
+    const stack = [...deps]
+    while (stack.length > 0) {
+      const cur = stack.pop()!
+      if (cur === taskId) return true
+      if (visited.has(cur)) continue
+      visited.add(cur)
+      const t = this.store.getTask(cur)
+      if (t?.dependsOn) {
+        for (const next of t.dependsOn) stack.push(next)
+      }
+    }
+    return false
+  }
+
+  private checkDependencyState(
+    deps: readonly string[],
+    policy: DependencyPolicy,
+  ): 'ready' | 'waiting' | 'abort' {
+    const resolved = deps.map((id) => this.store.getTask(id))
+    const isFailed = (t: WakeupTask | undefined): boolean =>
+      Boolean(t && (t.status === 'tripped' || (t.status === 'completed' && t.outcome === 'failed')))
+    const isSucceeded = (t: WakeupTask | undefined): boolean =>
+      Boolean(t && t.status === 'completed' && t.outcome === 'succeeded')
+    const isTerminal = (t: WakeupTask | undefined): boolean =>
+      Boolean(t && (t.status === 'completed' || t.status === 'cancelled' || t.status === 'tripped' || t.status === 'missed'))
+
+    if (policy === 'any_failed') {
+      if (resolved.some(isFailed)) return 'ready'
+      if (resolved.every((t) => isTerminal(t) && !isFailed(t))) return 'abort'
+      return 'waiting'
+    }
+
+    if (policy === 'all_completed') {
+      return resolved.every(isTerminal) ? 'ready' : 'waiting'
+    }
+
+    if (resolved.some((t) => t && isTerminal(t) && !isSucceeded(t))) {
+      return 'abort'
+    }
+    return resolved.every(isSucceeded) ? 'ready' : 'waiting'
+  }
+
+  private evaluateDependentTasks(finishedTask: WakeupTask): void {
+    const waiting = this.store
+      .listTasks({ includeTerminal: false })
+      .filter((t) => t.status === 'waiting_deps' && t.dependsOn?.includes(finishedTask.id))
+
+    for (const depTask of waiting) {
+      if (!depTask.dependsOn || depTask.dependsOn.length === 0) continue
+      const policy = depTask.dependencyPolicy ?? 'all_succeeded'
+      const state = this.checkDependencyState(depTask.dependsOn, policy)
+      if (state === 'waiting') continue
+
+      const nowMs = this.now()
+      if (state === 'abort') {
+        const reason =
+          policy === 'any_failed'
+            ? '前置任务均正常结束，无需启动失败补救任务'
+            : `前置任务「${finishedTask.title}」(${finishedTask.id}) 未成功 (${finishedTask.status}${finishedTask.outcome ? '/' + finishedTask.outcome : ''})，已自动取消下游任务`
+        const cancelled = this.store.upsertTask({
+          ...depTask,
+          status: 'cancelled',
+          nextWakeAt: null,
+          updatedAt: nowMs,
+          history: appendHistory(depTask, {
+            at: nowMs,
+            kind: 'cancelled',
+            summary: reason,
+          }),
+        })
+        this.notifyArmedChanged()
+        this.evaluateDependentTasks(cancelled)
+        continue
+      }
+
+      const upstreamSummaries = depTask.dependsOn
+        .map((id) => {
+          const up = this.store.getTask(id)
+          if (!up) return `- ${id}: (未找到)`
+          return `- [${up.id}] ${up.title}: ${up.status}${up.outcome ? '/' + up.outcome : ''}${up.outcomeSummary ? ` — ${up.outcomeSummary}` : ''}`
+        })
+        .join('\n')
+
+      const armed = this.store.upsertTask({
+        ...depTask,
+        status: 'armed',
+        nextWakeAt: nowMs,
+        updatedAt: nowMs,
+        history: appendHistory(depTask, {
+          at: nowMs,
+          kind: 'resumed',
+          summary: `前置依赖 [${depTask.dependsOn.join(', ')}] 已就绪（策略 ${policy}），立即激活唤醒`,
+        }),
+      })
+      this.notifyArmedChanged()
+      this.fireTask(armed.id, {
+        kind: 'dependency_ready',
+        summary: `前置依赖已满足（触发自「${finishedTask.title}」），下游链式任务已自动激活`,
+        detail: `前置任务结果汇总：\n${upstreamSummaries}`,
+        matchedAt: nowMs,
+      })
+    }
   }
 
   private resolveCronNextWakeTime(

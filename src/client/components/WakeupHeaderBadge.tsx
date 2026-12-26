@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { formatCountdownMs } from '../../shared/time.ts'
 import { wakeupClientStore } from '../api-client.ts'
+import { pickText, useWakeupLocale } from '../i18n.ts'
 import { ensureStyles } from '../styles.ts'
 import { WakeupIcon } from './WakeupIcon.tsx'
 
@@ -25,6 +26,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 }
 
 export function WakeupHeaderBadge({ sessionId, onOpenPanel }: WakeupHeaderBadgeProps): ReactNode {
+  const locale = useWakeupLocale()
   const snap = useSyncExternalStore(wakeupClientStore.subscribe, wakeupClientStore.getSnapshot)
   const [nowTick, setNowTick] = useState(() => wakeupClientStore.getServerNow())
   const lastTypingAtRef = useRef(0)
@@ -94,12 +96,16 @@ export function WakeupHeaderBadge({ sessionId, onOpenPanel }: WakeupHeaderBadgeP
     remainingMs <= IMMINENT_WARN_MS
 
   const label = !snap.settings.globalEnabled
-    ? `守望已暂停 (${active.length})`
+    ? pickText(locale, `守望已暂停 (${active.length})`, `Wakeup Paused (${active.length})`)
     : isImminent && remainingMs !== null
-      ? `${Math.ceil(remainingMs / 1000)}s 后唤醒 · 点此+10m`
+      ? pickText(locale, `${Math.ceil(remainingMs / 1000)}s 后唤醒 · 点此+10m`, `Waking in ${Math.ceil(remainingMs / 1000)}s · +10m`)
       : nextArmed && remainingMs !== null
-        ? `守望 ${formatCountdownMs(remainingMs)}${active.length > 1 ? ` (+${active.length - 1})` : ''}`
-        : `已唤醒 (${active.length})`
+        ? pickText(
+            locale,
+            `守望 ${formatCountdownMs(remainingMs)}${active.length > 1 ? ` (+${active.length - 1})` : ''}`,
+            `Wake ${formatCountdownMs(remainingMs)}${active.length > 1 ? ` (+${active.length - 1})` : ''}`,
+          )
+        : pickText(locale, `已唤醒 (${active.length})`, `Waking (${active.length})`)
 
   const handleClick = (): void => {
     if (isImminent && nextArmed) {

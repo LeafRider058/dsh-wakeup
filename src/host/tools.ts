@@ -1,10 +1,12 @@
 /** Five model-facing wakeup_* tools registered on DSH ctx.tools. */
 
+import { join } from 'node:path'
 import { formatCountdownMs, formatDurationSec } from '../shared/time.ts'
 import {
   HOOK_PATH,
   type AutonomyLevel,
   type BusyPolicy,
+  type DependencyPolicy,
   type GroupWaitFor,
   type MetricValue,
   type MissedPolicy,
@@ -182,6 +184,18 @@ function sanitizeTriggers(raw: unknown): TriggerSpec[] | undefined {
         ...(label ? { label } : {}),
         ...(pollIntervalSec ? { pollIntervalSec } : {}),
       })
+    } else if (type === 'port_watch' && typeof rec.port === 'number' && rec.port >= 1 && rec.port <= 65535) {
+      const cond = rec.condition === 'closed' ? 'closed' : 'open'
+      out.push({
+        type: 'port_watch',
+        ...(typeof rec.host === 'string' && rec.host.trim() ? { host: rec.host.trim() } : {}),
+        port: Math.trunc(rec.port),
+        condition: cond,
+        ...(typeof rec.timeoutSec === 'number' && rec.timeoutSec > 0 ? { timeoutSec: rec.timeoutSec } : {}),
+        ...(id ? { id } : {}),
+        ...(label ? { label } : {}),
+        ...(pollIntervalSec ? { pollIntervalSec } : {}),
+      })
     }
   }
   return out
@@ -218,9 +232,15 @@ function sanitizeProgressTracker(raw: unknown): ProgressTrackerSpec | undefined 
   }
 }
 
-function summarizeTask(task: WakeupTask, nowMs: number, webhookBaseUrl?: string): Record<string, unknown> {
+function summarizeTask(
+  task: WakeupTask,
+  nowMs: number,
+  webhookBaseUrl?: string,
+  inboxDir?: string,
+): Record<string, unknown> {
   const webhookPath = `${HOOK_PATH}?taskId=${encodeURIComponent(task.id)}&token=${encodeURIComponent(task.webhookToken)}`
   const webhookUrl = webhookBaseUrl ? `${webhookBaseUrl.replace(/\/$/, '')}${webhookPath}` : webhookPath
+  const inboxSignalFile = inboxDir ? join(inboxDir, `${task.id}.${task.webhookToken}.json`) : undefined
   return {
     id: task.id,
     sessionId: task.sessionId,
@@ -230,6 +250,9 @@ function summarizeTask(task: WakeupTask, nowMs: number, webhookBaseUrl?: string)
     ...(task.cronExpr ? { cronExpr: task.cronExpr } : {}),
     autonomyLevel: task.autonomyLevel,
     ...(task.groupId ? { groupId: task.groupId, groupWaitFor: task.groupWaitFor ?? 'any' } : {}),
+    ...(task.dependsOn && task.dependsOn.length > 0
+      ? { dependsOn: task.dependsOn, dependencyPolicy: task.dependencyPolicy ?? 'all_succeeded' }
+      : {}),
     consecutiveNoProgress: task.consecutiveNoProgress,
     wakeupCount: task.wakeupCount,
     maxWakeups: task.maxWakeups,
@@ -239,6 +262,7 @@ function summarizeTask(task: WakeupTask, nowMs: number, webhookBaseUrl?: string)
     triggersCount: task.triggers.length,
     webhookPath,
     webhookUrl,
+    ...(inboxSignalFile ? { inboxSignalFile } : {}),
     latestMetrics: task.metricsHistory.at(-1)?.values ?? null,
     outcome: task.outcome ?? null,
     outcomeSummary: task.outcomeSummary ?? null,
@@ -251,6 +275,7 @@ export function registerWakeupTools(
     readonly store: WakeupStore
     readonly scheduler: WakeupScheduler
     readonly getWebhookBaseUrl?: () => string | undefined
+    readonly getInboxDir?: () => string | undefined
     readonly now?: () => number
   },
 ): () => void {
@@ -261,16 +286,18 @@ export function registerWakeupTools(
     type: 'object',
     properties: {
       id: { type: 'string' },
-      type: { type: 'string', enum: ['pid', 'log_pattern', 'file_watch', 'stall_detect', 'command', 'http_poll'] },
+      type: { type: 'string', enum: ['pid', 'log_pattern', 'file_watch', 'stall_detect', 'command', 'http_poll', 'port_watch'] },
       label: { type: 'string' },
       pollIntervalSec: { type: 'number' },
       pid: { type: 'number' },
+      host: { type: 'string' },
+      port: { type: 'number' },
       path: { type: 'string' },
       pattern: { type: 'string' },
       flags: { type: 'string' },
       contextLines: { type: 'number' },
       fromStart: { type: 'boolean' },
-      condition: { type: 'string', enum: ['exists', 'modified', 'removed'] },
+      condition: { type: 'string', enum: ['exists', 'modified', 'removed', 'open', 'closed'] },
       stallForSec: { type: 'number' },
       command: { type: 'string' },
       cwd: { type: 'string' },
@@ -326,6 +353,16 @@ export function registerWakeupTools(
             enum: ['all', 'any'],
             description: '分组汇合策略：all 表示同组全部成员就绪后合并唤醒一次（异常/卡死仍立即止损）；any 表示各自独立唤醒',
           },
+          dependsOn: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '可选前置依赖任务 ID 列表（DAG 链式编排），依赖未满足前处于 waiting_deps 状态',
+          },
+          dependencyPolicy: {
+            type: 'string',
+            enum: ['all_succeeded', 'all_completed', 'any_failed'],
+            description: '依赖触发策略：all_succeeded 前置全部成功激活（默认）| all_completed 前置全部终态激活 | any_failed 任一失败/熔断时激活补救',
+          },
           maxNoProgressStreak: { type: 'number', description: '连续零进展自动保护阈值（0 关闭，默认读取全局配置 3）' },
           triggers: { type: 'array', items: triggerItemSchema, description: '可选的零 Token 哨兵探针列表，条件命中时不等倒计时提前唤醒' },
           progressTracker: {
@@ -360,7 +397,9 @@ export function registerWakeupTools(
             `- 状态：${String(t.status)} | 模式：${String(t.mode)} | 轮次：${String(t.wakeupCount)}/${String(t.maxWakeups)}`,
             `- 下次唤醒：${String(t.nextWakeAtIso)}（等待 ${formatDurationSec(Number(t.delaySec) || 0)}）`,
             `- 已挂载哨兵探针：${String(t.triggersCount)} 个`,
-            `- 本地 Webhook 提前唤醒端点：POST ${String(t.webhookUrl)}`,
+            ...(t.inboxSignalFile
+              ? [`- 本地零端口信号触发文件：写入 JSON 到 ${String(t.inboxSignalFile)} 即可毫秒级提前唤醒`]
+              : [`- 本地提前唤醒端点：POST ${String(t.webhookUrl)}`]),
             '现在可以结束当前回合释放上下文，到期或探针命中时会自动唤醒本会话。',
           ]
           return [{ type: 'text', text: lines.join('\n') }]
@@ -413,13 +452,21 @@ export function registerWakeupTools(
               : {}),
             ...(typeof a.groupId === 'string' && a.groupId.trim() ? { groupId: a.groupId.trim() } : {}),
             ...(a.groupWaitFor === 'all' || a.groupWaitFor === 'any' ? { groupWaitFor: a.groupWaitFor as GroupWaitFor } : {}),
+            ...(Array.isArray(a.dependsOn)
+              ? { dependsOn: a.dependsOn.filter((x): x is string => typeof x === 'string' && x.trim().length > 0) }
+              : {}),
+            ...(a.dependencyPolicy === 'all_succeeded' ||
+            a.dependencyPolicy === 'all_completed' ||
+            a.dependencyPolicy === 'any_failed'
+              ? { dependencyPolicy: a.dependencyPolicy as DependencyPolicy }
+              : {}),
             ...(typeof a.maxNoProgressStreak === 'number' ? { maxNoProgressStreak: a.maxNoProgressStreak } : {}),
             ...(a.triggers !== undefined ? { triggers: sanitizeTriggers(a.triggers) } : {}),
             ...(a.progressTracker !== undefined ? { progressTracker: sanitizeProgressTracker(a.progressTracker) } : {}),
             ...(a.metrics !== undefined ? { metrics: sanitizeMetrics(a.metrics) } : {}),
             ...(typeof a.metricsNote === 'string' ? { metricsNote: a.metricsNote } : {}),
           })
-          return { ok: true, task: summarizeTask(task, now(), deps.getWebhookBaseUrl?.()) }
+          return { ok: true, task: summarizeTask(task, now(), deps.getWebhookBaseUrl?.(), deps.getInboxDir?.()) }
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) }
         }

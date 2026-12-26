@@ -1,8 +1,9 @@
 {
   "name": "dsh-wakeup",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": false,
-  "description": "Autonomous async wakeup, Cron scheduler, and zero-token event watchdog plugin for DeepSeek Harness (DSH): adaptive check-ins, HTTP/PID/log/file/command triggers, multi-channel push notifications, and anti-compaction checkpoints.",
+  "icon": "assets/icon.png",
+  "description": "Autonomous async wakeup, Cron scheduler, zero-token event watchdog (HTTP/TCP/PID/log/file/command + local signal inbox), DAG task chaining, and ntfy two-way lockscreen remote control for DeepSeek Harness (DSH).",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -27,10 +28,13 @@
     "./package.json": "./package.json"
   },
   "files": [
+    "assets",
     "lib",
     "skills",
     "cordis.patch.yml",
+    "screenshots.json",
     "README.md",
+    "README.zh.md",
     "LICENSE"
   ],
   "dsh": {
@@ -48,7 +52,7 @@
   },
   "engines": {
     "node": ">=22",
-    "dsh": ">=0.3.0-rc.1"
+    "dsh": ">=0.2.1-rc.1 <0.3.0 || >=0.3.0-rc.1 <0.4.0 || >=0.4.0-alpha.1 <1.0.0"
   },
   "repository": {
     "type": "git",
@@ -63,9 +67,9 @@
     "ws": "^8.18.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": ">=4.0.0",
-    "@deepseek-ai/dsh-host-webserver": ">=0.3.0-rc.1",
-    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1"
+    "@deepseek-ai/cordis": "^4.0.0",
+    "@deepseek-ai/dsh-host-webserver": ">=0.2.1-rc.1 <0.3.0 || >=0.3.0-rc.1 <0.4.0 || >=0.4.0-alpha.1 <1.0.0",
+    "@deepseek-ai/dsh-llm": ">=0.2.1-rc.1 <0.3.0 || >=0.3.0-rc.1 <0.4.0 || >=0.4.0-alpha.1 <1.0.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {

@@ -1,6 +1,7 @@
 /** Full DSH Host Plugin entry for dsh-wakeup. */
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { join } from 'node:path'
 import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
 import { isInQuietHours } from '../shared/quiet-hours.ts'
@@ -17,6 +18,7 @@ import {
   TASKS_PATH,
   WS_PATH,
   type AutonomyLevel,
+  type DependencyPolicy,
   type GroupWaitFor,
   type HostWsMessage,
   type ProgressTrackerSpec,
@@ -33,9 +35,11 @@ import {
   type SessionLike,
   type TypertGatewayLike,
 } from './dispatcher.ts'
+import { SignalInboxWatcher } from './inbox.ts'
 import { KeepAwakeManager } from './keep-awake.ts'
 import { checkRouteAccess, type ConnectionTrustLike } from './local-auth.ts'
 import { buildTaskPushPayload, sendPushNotification } from './notifier.ts'
+import { NtfyRemoteListener } from './ntfy-remote.ts'
 import { ProgressTrackerEngine } from './progress-tracker.ts'
 import { QrPairingManager } from './qr-pairing.ts'
 import { WakeupScheduler } from './scheduler.ts'
@@ -196,6 +200,12 @@ export function apply(ctx: HostContextLike, opts?: { readonly storageDir?: strin
   })
 
   const keepAwake = new KeepAwakeManager({ log })
+  const inboxWatcher = new SignalInboxWatcher({
+    inboxDir: join(store.getStorageDir(), 'inbox'),
+    store,
+    scheduler,
+    log,
+  })
   const progressTracker = new ProgressTrackerEngine({
     getSettings: () => store.getSettings(),
     getTask: (id) => store.getTask(id),
@@ -208,12 +218,76 @@ export function apply(ctx: HostContextLike, opts?: { readonly storageDir?: strin
     log,
   })
 
-  const syncKeepAwake = (armedCount?: number): void => {
+  const ntfyRemote = new NtfyRemoteListener({
+    getPushConfig: () => store.getSettings().push,
+    onRemoteCommand: async (cmd) => {
+      const task = store.getTask(cmd.taskId)
+      if (!task) return { ok: false, summary: `未找到任务 ${cmd.taskId}` }
+      let summary = ''
+      try {
+        if (cmd.action === 'wake_now') {
+          if (task.status === 'paused' || task.status === 'waking' || task.status === 'completed') {
+            scheduler.scheduleTask({
+              taskId: task.status === 'completed' ? undefined : task.id,
+              sessionId: task.sessionId,
+              title: task.title,
+              goal: task.goal,
+              checkPlan: task.checkPlan,
+              delaySec: Math.max(store.getSettings().minIntervalSec, 30),
+            })
+          }
+          scheduler.handleTriggerHit(task.id, {
+            kind: 'remote_action',
+            summary: '用户通过手机锁屏按钮批准立即继续执行',
+            matchedAt: Date.now(),
+          }) || scheduler.triggerNow(task.id, '手机锁屏按钮批准立即继续执行')
+          summary = `已批准并立即唤醒「${task.title}」`
+        } else if (cmd.action === 'snooze') {
+          const sec = cmd.delaySec ?? 1800
+          scheduler.snoozeTask(task.id, sec, '手机锁屏按钮远程延后')
+          summary = `已将「${task.title}」延后 ${Math.round(sec / 60)} 分钟`
+        } else if (cmd.action === 'pause') {
+          scheduler.pauseTask(task.id, '手机锁屏按钮远程暂停')
+          summary = `已暂停守望「${task.title}」`
+        } else if (cmd.action === 'cancel') {
+          scheduler.cancelTask(task.id, '手机锁屏按钮远程取消')
+          summary = `已取消守望「${task.title}」`
+        }
+        const pushCfg = store.getSettings().push
+        if (pushCfg.enabled && pushCfg.provider === 'ntfy') {
+          void sendPushNotification(pushCfg, {
+            event: 'test',
+            title: `[dsh-wakeup] 远程指令已执行`,
+            body: summary,
+          })
+        }
+        return { ok: true, summary }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        log('warn', `执行手机远程指令失败 (${cmd.action} ${cmd.taskId}): ${msg}`)
+        return { ok: false, summary: msg }
+      }
+    },
+    log,
+  })
+
+  const syncRuntimeSidecars = (armedCount?: number): void => {
     const settings = store.getSettings()
+    const allTasks = store.listTasks({ includeTerminal: true })
     const count =
-      armedCount ??
-      store.listTasks({ includeTerminal: false }).filter((t) => t.status === 'armed').length
+      armedCount ?? allTasks.filter((t) => t.status === 'armed').length
+    const hasPendingOrNeedsHuman =
+      count > 0 ||
+      allTasks.some(
+        (t) =>
+          t.status === 'waking' ||
+          t.status === 'waiting_group' ||
+          t.status === 'waiting_deps' ||
+          t.outcome === 'needs_human',
+      )
     keepAwake.sync(settings.globalEnabled && settings.keepAwakeWhileArmed && count > 0)
+    inboxWatcher.syncActive(settings.globalEnabled && count > 0)
+    ntfyRemote.sync(settings.globalEnabled && hasPendingOrNeedsHuman)
   }
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD })
@@ -258,7 +332,7 @@ export function apply(ctx: HostContextLike, opts?: { readonly storageDir?: strin
     onArmedTasksChanged: (armed) => {
       triggers.syncArmedTasks(armed)
       progressTracker.syncArmedTasks(armed)
-      syncKeepAwake(armed.length)
+      syncRuntimeSidecars(armed.length)
     },
     onTaskCompleted: (task) => {
       const settings = store.getSettings()
@@ -286,7 +360,7 @@ export function apply(ctx: HostContextLike, opts?: { readonly storageDir?: strin
       broadcast({ type: 'task_updated', task, keepAwakeActive: keepAwake.isActive(), serverNow: Date.now() }),
     onTaskDeleted: (taskId) => broadcast({ type: 'task_deleted', taskId, serverNow: Date.now() }),
     onSettingsUpdated: (settings) => {
-      syncKeepAwake()
+      syncRuntimeSidecars()
       broadcast({ type: 'settings_updated', settings, serverNow: Date.now() })
     },
   })
@@ -314,6 +388,8 @@ export function apply(ctx: HostContextLike, opts?: { readonly storageDir?: strin
       settings: store.getSettings(),
       keepAwakeActive: keepAwake.isActive(),
       inQuietHours: isInQuietHours(store.getSettings().quietHours),
+      remoteControlConnected: ntfyRemote.isConnected(),
+      inboxDir: inboxWatcher.getInboxDir(),
       serverNow: Date.now(),
     })
     const activePair = pairing.getSession()
@@ -389,6 +465,8 @@ export function apply(ctx: HostContextLike, opts?: { readonly storageDir?: strin
           ok: true,
           serverNow: Date.now(),
           settings: store.getSettings(),
+          inboxDir: inboxWatcher.getInboxDir(),
+          remoteControlConnected: ntfyRemote.isConnected(),
           tasks: store.listTasks({ sessionId, includeTerminal }),
         })
         return
@@ -425,9 +503,40 @@ export function apply(ctx: HostContextLike, opts?: { readonly storageDir?: strin
               ...(body.groupWaitFor === 'all' || body.groupWaitFor === 'any'
                 ? { groupWaitFor: body.groupWaitFor as GroupWaitFor }
                 : {}),
+              ...(Array.isArray(body.dependsOn)
+                ? { dependsOn: body.dependsOn.filter((x): x is string => typeof x === 'string' && x.trim().length > 0) }
+                : {}),
+              ...(body.dependencyPolicy === 'all_succeeded' ||
+              body.dependencyPolicy === 'all_completed' ||
+              body.dependencyPolicy === 'any_failed'
+                ? { dependencyPolicy: body.dependencyPolicy as DependencyPolicy }
+                : {}),
               ...(Array.isArray(body.triggers) ? { triggers: body.triggers as TriggerSpec[] } : {}),
               ...(body.progressTracker && typeof body.progressTracker === 'object'
                 ? { progressTracker: body.progressTracker as ProgressTrackerSpec }
+                : {}),
+            })
+            sendJson(res, 200, { ok: true, task })
+            return
+          }
+          if (action === 'update') {
+            if (!taskId) {
+              sendJson(res, 400, { ok: false, error: '缺少 taskId' })
+              return
+            }
+            const task = scheduler.updateTask(taskId, {
+              ...(typeof body.title === 'string' && body.title.trim() ? { title: body.title.trim() } : {}),
+              ...(typeof body.goal === 'string' && body.goal.trim() ? { goal: body.goal.trim() } : {}),
+              ...(typeof body.checkPlan === 'string' && body.checkPlan.trim() ? { checkPlan: body.checkPlan.trim() } : {}),
+              ...(typeof body.delay === 'string' && body.delay.trim() ? { delay: body.delay.trim() } : {}),
+              ...(typeof body.delaySec === 'number' ? { delaySec: body.delaySec } : {}),
+              ...(typeof body.cronExpr === 'string' ? { cronExpr: body.cronExpr.trim() || null } : {}),
+              ...(typeof body.mode === 'string' ? { mode: body.mode as ScheduleMode } : {}),
+              ...(typeof body.maxWakeups === 'number' ? { maxWakeups: body.maxWakeups } : {}),
+              ...(body.autonomyLevel === 'observe_only' ||
+              body.autonomyLevel === 'auto_recover' ||
+              body.autonomyLevel === 'full_auto'
+                ? { autonomyLevel: body.autonomyLevel as AutonomyLevel }
                 : {}),
             })
             sendJson(res, 200, { ok: true, task })
@@ -626,11 +735,11 @@ export function apply(ctx: HostContextLike, opts?: { readonly storageDir?: strin
     },
   })
 
-  // 4. Local loopback Webhook route (exact + prefix; token-authenticated, anonymous auth for curl/python scripts)
+  // 4. Local loopback Webhook route (host-authenticated; external scripts should drop JSON into inboxDir)
   const disposeHookExactRoute = ctx.webServer.register({
     kind: 'exact',
     path: HOOK_PATH,
-    auth: 'anonymous',
+    auth: 'required',
     handler: async (req, res) => {
       await handleWebhookRequest(req, res, { store, scheduler })
     },
@@ -638,7 +747,7 @@ export function apply(ctx: HostContextLike, opts?: { readonly storageDir?: strin
   const disposeHookRoute = ctx.webServer.register({
     kind: 'prefix',
     path: HOOK_PREFIX,
-    auth: 'anonymous',
+    auth: 'required',
     handler: async (req, res) => {
       await handleWebhookRequest(req, res, { store, scheduler })
     },
@@ -690,7 +799,12 @@ export function apply(ctx: HostContextLike, opts?: { readonly storageDir?: strin
 
     ctx.inject(['tools'], (scope) => {
       if (!scope.tools) return
-      const dispose = registerWakeupTools(scope.tools, { store, scheduler, getWebhookBaseUrl })
+      const dispose = registerWakeupTools(scope.tools, {
+        store,
+        scheduler,
+        getWebhookBaseUrl,
+        getInboxDir: () => inboxWatcher.getInboxDir(),
+      })
       scope.effect(() => dispose, 'dsh-wakeup: tools')
     })
 
@@ -730,7 +844,12 @@ export function apply(ctx: HostContextLike, opts?: { readonly storageDir?: strin
     })
   } else {
     if (ctx.tools) {
-      disposeDirectTools = registerWakeupTools(ctx.tools, { store, scheduler, getWebhookBaseUrl })
+      disposeDirectTools = registerWakeupTools(ctx.tools, {
+        store,
+        scheduler,
+        getWebhookBaseUrl,
+        getInboxDir: () => inboxWatcher.getInboxDir(),
+      })
     }
     if (ctx.commands) {
       disposeDirectCommands = registerWakeupCommand(ctx.commands, { store, scheduler })
@@ -792,6 +911,8 @@ export function apply(ctx: HostContextLike, opts?: { readonly storageDir?: strin
       // ignore
     }
     pairing.dispose()
+    ntfyRemote.dispose()
+    inboxWatcher.dispose()
     progressTracker.dispose()
     keepAwake.dispose()
     triggers.dispose()

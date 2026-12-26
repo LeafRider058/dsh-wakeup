@@ -2,6 +2,7 @@
 
 import { exec } from 'node:child_process'
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs'
+import { createConnection } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { formatDurationSec } from '../shared/time.ts'
@@ -262,6 +263,8 @@ export class TriggerEngine {
         return this.createCommandProbe(taskId, triggerId, spec)
       case 'http_poll':
         return this.createHttpPollProbe(taskId, triggerId, spec)
+      case 'port_watch':
+        return this.createPortWatchProbe(taskId, triggerId, spec)
       default:
         return null
     }
@@ -728,6 +731,82 @@ export class TriggerEngine {
     const initial = setTimeout(() => {
       void tick()
     }, Math.min(50, pollMs))
+    if (typeof initial.unref === 'function') initial.unref()
+
+    return {
+      key: `${taskId}:${triggerId}`,
+      stop: () => {
+        stopped = true
+        clearTimeout(initial)
+        clearInterval(timer)
+      },
+    }
+  }
+
+  private createPortWatchProbe(
+    taskId: string,
+    triggerId: string,
+    spec: Extract<TriggerSpec, { type: 'port_watch' }>,
+  ): ProbeHandle {
+    const host = (spec.host || '127.0.0.1').trim() || '127.0.0.1'
+    const port = Math.trunc(spec.port)
+    if (!Number.isFinite(port) || port < 1 || port > 65535) {
+      this.log('warn', `port_watch 端口号无效 (${spec.port})，已跳过。`)
+      return { key: `${taskId}:${triggerId}`, stop: () => {} }
+    }
+    const pollMs = this.resolvePollMs(spec.pollIntervalSec, 5, 1)
+    const timeoutMs = Math.max(300, Math.min(15_000, Math.trunc((spec.timeoutSec ?? 2) * 1000)))
+    let stopped = false
+    let running = false
+
+    const probeTcp = (): Promise<boolean> =>
+      new Promise((resolve) => {
+        let settled = false
+        const finish = (open: boolean): void => {
+          if (settled) return
+          settled = true
+          try {
+            socket.destroy()
+          } catch {
+            // ignore
+          }
+          resolve(open)
+        }
+        const socket = createConnection({ host, port })
+        socket.setTimeout(timeoutMs)
+        socket.once('connect', () => finish(true))
+        socket.once('timeout', () => finish(false))
+        socket.once('error', () => finish(false))
+      })
+
+    const tick = async (): Promise<void> => {
+      if (stopped || this.disposed || running) return
+      running = true
+      try {
+        const isOpen = await probeTcp()
+        if (stopped || this.disposed) return
+        if ((spec.condition === 'open' && isOpen) || (spec.condition === 'closed' && !isOpen)) {
+          this.emitOnce(taskId, {
+            kind: 'port_watch',
+            triggerId,
+            summary: `TCP 端口 ${host}:${port} 已${isOpen ? '开放就绪' : '关闭断开'}${spec.label ? ` (${spec.label})` : ''}`,
+            detail: `port_watch 检测到目标 ${host}:${port} 当前状态为 ${isOpen ? 'open' : 'closed'}，满足条件 condition=${spec.condition}。`,
+            matchedAt: this.now(),
+            payload: { host, port, open: isOpen, condition: spec.condition },
+          })
+        }
+      } finally {
+        running = false
+      }
+    }
+
+    const timer = setInterval(() => {
+      void tick()
+    }, pollMs)
+    if (typeof timer.unref === 'function') timer.unref()
+    const initial = setTimeout(() => {
+      void tick()
+    }, Math.min(80, pollMs))
     if (typeof initial.unref === 'function') initial.unref()
 
     return {

@@ -21,6 +21,8 @@ export interface ClientSnapshot {
   readonly pairing: PairingSessionView | null
   readonly keepAwakeActive: boolean
   readonly inQuietHours: boolean
+  readonly remoteControlConnected: boolean
+  readonly inboxDir: string
   readonly connected: boolean
   readonly loading: boolean
   readonly clockOffsetMs: number
@@ -61,6 +63,8 @@ class WakeupClientStore {
     pairing: null,
     keepAwakeActive: false,
     inQuietHours: false,
+    remoteControlConnected: false,
+    inboxDir: '',
     connected: false,
     loading: true,
     clockOffsetMs: 0,
@@ -143,11 +147,17 @@ class WakeupClientStore {
         const data = (await res.json()) as {
           readonly tasks?: readonly WakeupTask[]
           readonly settings?: WakeupSettings
+          readonly inboxDir?: string
+          readonly remoteControlConnected?: boolean
           readonly serverNow?: number
         }
         this.emit({
           tasks: sortTasks(data.tasks ?? []),
           settings: data.settings ?? this.snapshot.settings,
+          ...(typeof data.inboxDir === 'string' ? { inboxDir: data.inboxDir } : {}),
+          ...(typeof data.remoteControlConnected === 'boolean'
+            ? { remoteControlConnected: data.remoteControlConnected }
+            : {}),
           clockOffsetMs: typeof data.serverNow === 'number' ? data.serverNow - Date.now() : this.snapshot.clockOffsetMs,
           loading: false,
           error: null,
@@ -358,6 +368,10 @@ class WakeupClientStore {
         settings: msg.settings,
         keepAwakeActive: Boolean(msg.keepAwakeActive),
         inQuietHours: Boolean(msg.inQuietHours),
+        ...(typeof msg.remoteControlConnected === 'boolean'
+          ? { remoteControlConnected: msg.remoteControlConnected }
+          : {}),
+        ...(typeof msg.inboxDir === 'string' ? { inboxDir: msg.inboxDir } : {}),
         clockOffsetMs: msg.serverNow - Date.now(),
         loading: false,
         error: null,

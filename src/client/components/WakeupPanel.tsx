@@ -3,8 +3,8 @@
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { formatCountdownMs, formatDurationSec } from '../../shared/time.ts'
 import {
-  HOOK_PATH,
   type AutonomyLevel,
+  type DependencyPolicy,
   type GroupWaitFor,
   type ProgressTrackerSpec,
   type ScheduleMode,
@@ -12,20 +12,21 @@ import {
   type WakeupTask,
 } from '../../shared/types.ts'
 import { wakeupClientStore } from '../api-client.ts'
+import { pickText, useWakeupLocale } from '../i18n.ts'
 import { ensureStyles } from '../styles.ts'
-import { resolveLoopbackWebhookUrl } from '../transport-url.ts'
 import { MetricSparklines } from './Sparkline.tsx'
 
 export interface WakeupPanelProps {
   readonly sessionId?: string
 }
 
-type CreatorTemplateId = 'reminder' | 'cron' | 'http' | 'pid' | 'log'
+type CreatorTemplateId = 'reminder' | 'cron' | 'http' | 'github_ci' | 'port' | 'pid' | 'log'
 
-const STATUS_LABELS: Record<WakeupTask['status'], string> = {
+const STATUS_LABELS_ZH: Record<WakeupTask['status'], string> = {
   armed: '守望中',
   waking: '已唤醒待决策',
   waiting_group: '待同组汇合',
+  waiting_deps: '待前置依赖',
   paused: '已暂停',
   completed: '已完成',
   cancelled: '已取消',
@@ -33,30 +34,62 @@ const STATUS_LABELS: Record<WakeupTask['status'], string> = {
   missed: '已逾期',
 }
 
-const AUTONOMY_LABELS: Record<AutonomyLevel, string> = {
+const STATUS_LABELS_EN: Record<WakeupTask['status'], string> = {
+  armed: 'Armed',
+  waking: 'Waking',
+  waiting_group: 'Waiting Group',
+  waiting_deps: 'Waiting Deps',
+  paused: 'Paused',
+  completed: 'Completed',
+  cancelled: 'Cancelled',
+  tripped: 'Tripped',
+  missed: 'Missed',
+}
+
+const AUTONOMY_LABELS_ZH: Record<AutonomyLevel, string> = {
   observe_only: '只读观察',
   auto_recover: '受控自愈',
   full_auto: '全自主',
 }
+
+const AUTONOMY_LABELS_EN: Record<AutonomyLevel, string> = {
+  observe_only: 'Observe Only',
+  auto_recover: 'Auto Recover',
+  full_auto: 'Full Auto',
+}
+
+const PROBE_TRIGGER_KINDS = new Set([
+  'pid_exit',
+  'log_pattern',
+  'file_watch',
+  'stall_detect',
+  'command',
+  'http_poll',
+  'port_watch',
+  'inbox_signal',
+  'webhook',
+])
 
 function triggerChipText(spec: TriggerSpec): string {
   switch (spec.type) {
     case 'pid':
       return `PID ${spec.pid}`
     case 'log_pattern':
-      return `日志 /${spec.pattern.slice(0, 18)}/`
+      return `Log /${spec.pattern.slice(0, 18)}/`
     case 'file_watch':
-      return `文件(${spec.condition})`
+      return `File(${spec.condition})`
     case 'stall_detect':
-      return `卡死检测 ${spec.stallForSec}s`
+      return `Stall ${spec.stallForSec}s`
     case 'command':
-      return '命令探针'
+      return 'Command'
+    case 'port_watch':
+      return `TCP ${spec.host || '127.0.0.1'}:${spec.port} (${spec.condition})`
     case 'http_poll': {
       try {
         const u = new URL(spec.url)
         return `HTTP ${u.host}${u.pathname.slice(0, 14)}`
       } catch {
-        return 'HTTP 探针'
+        return 'HTTP'
       }
     }
   }
@@ -73,6 +106,9 @@ function copyText(text: string): Promise<boolean> {
 }
 
 export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
+  const locale = useWakeupLocale()
+  const STATUS_LABELS = locale === 'en' ? STATUS_LABELS_EN : STATUS_LABELS_ZH
+  const AUTONOMY_LABELS = locale === 'en' ? AUTONOMY_LABELS_EN : AUTONOMY_LABELS_ZH
   const snap = useSyncExternalStore(wakeupClientStore.subscribe, wakeupClientStore.getSnapshot)
   const [nowTick, setNowTick] = useState(() => wakeupClientStore.getServerNow())
   const [scope, setScope] = useState<'session' | 'all'>(sessionId ? 'session' : 'all')
@@ -91,6 +127,9 @@ export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
   const [httpJsonPath, setHttpJsonPath] = useState('')
   const [httpPattern, setHttpPattern] = useState('')
   const [httpOnChange, setHttpOnChange] = useState(true)
+  const [portHost, setPortHost] = useState('127.0.0.1')
+  const [portNum, setPortNum] = useState('3000')
+  const [portCond, setPortCond] = useState<'open' | 'closed'>('open')
   const [pidInput, setPidInput] = useState('')
   const [logPath, setLogPath] = useState('')
   const [logPattern, setLogPattern] = useState('ERROR|Exception|finished|completed')
@@ -99,8 +138,21 @@ export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
   const [autonomyLevel, setAutonomyLevel] = useState<AutonomyLevel>('auto_recover')
   const [groupId, setGroupId] = useState('')
   const [groupWaitFor, setGroupWaitFor] = useState<GroupWaitFor>('all')
+  const [dependsOnInput, setDependsOnInput] = useState('')
+  const [dependencyPolicy, setDependencyPolicy] = useState<DependencyPolicy>('all_succeeded')
   const [submitting, setSubmitting] = useState(false)
   const [reportPreview, setReportPreview] = useState<Record<string, string>>({})
+
+  // Inline task editor state
+  const [editingTaskId, setEditingTaskId] = useState<string | null>(null)
+  const [editTitle, setEditTitle] = useState('')
+  const [editCheckPlan, setEditCheckPlan] = useState('')
+  const [editMode, setEditMode] = useState<ScheduleMode>('once')
+  const [editDelay, setEditDelay] = useState('15m')
+  const [editCronExpr, setEditCronExpr] = useState('')
+  const [editAutonomy, setEditAutonomy] = useState<AutonomyLevel>('auto_recover')
+  const [editMaxWakeups, setEditMaxWakeups] = useState('20')
+  const [editSaving, setEditSaving] = useState(false)
 
   const hasCountdown = snap.tasks.some((t) => t.status === 'armed' && t.nextWakeAt !== null)
 
@@ -133,8 +185,34 @@ export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
     } else if (id === 'http') {
       setMode('once')
       setDelay('30m')
-      setTitle('HTTP 接口状态监控')
-      setCheckPlan('查看接口返回变化并执行后续操作。')
+      setTitle(pickText(locale, 'HTTP 接口状态监控', 'HTTP Endpoint Watch'))
+      setCheckPlan(pickText(locale, '查看接口返回变化并执行后续操作。', 'Inspect API response changes and take the next step.'))
+    } else if (id === 'github_ci') {
+      setMode('once')
+      setDelay('20m')
+      setTitle(pickText(locale, 'GitHub Actions CI 监控', 'GitHub Actions CI Watch'))
+      setCheckPlan(
+        pickText(
+          locale,
+          '检查最新 GitHub Actions workflow 运行结论，若失败则拉取失败日志分析原因。',
+          'Check the latest GitHub Actions workflow conclusion and analyze failing job logs if needed.',
+        ),
+      )
+      setHttpUrl('https://api.github.com/repos/<owner>/<repo>/actions/runs?per_page=1')
+      setHttpJsonPath('workflow_runs.0.status')
+      setHttpPattern('completed')
+      setHttpOnChange(false)
+    } else if (id === 'port') {
+      setMode('once')
+      setDelay('15m')
+      setTitle(pickText(locale, 'TCP 端口就绪监控', 'TCP Port Readiness Watch'))
+      setCheckPlan(
+        pickText(
+          locale,
+          '确认目标服务端口状态后继续执行联调、测试或部署步骤。',
+          'Verify target TCP service port state and proceed with tests or deployment.',
+        ),
+      )
     } else if (id === 'pid') {
       setMode('once')
       setDelay('30m')
@@ -160,7 +238,7 @@ export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
     }
 
     const triggers: TriggerSpec[] = []
-    if (template === 'http' && httpUrl.trim()) {
+    if ((template === 'http' || template === 'github_ci') && httpUrl.trim()) {
       triggers.push({
         type: 'http_poll',
         url: httpUrl.trim(),
@@ -168,6 +246,19 @@ export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
         ...(httpPattern.trim() ? { matchPattern: httpPattern.trim() } : {}),
         triggerOnChange: httpOnChange,
         pollIntervalSec: 30,
+      })
+    } else if (template === 'port' && portNum.trim()) {
+      const p = Number(portNum.trim())
+      if (!Number.isInteger(p) || p < 1 || p > 65535) {
+        setNotice(pickText(locale, '端口号必须在 1–65535 之间', 'Port must be between 1 and 65535'))
+        return
+      }
+      triggers.push({
+        type: 'port_watch',
+        host: portHost.trim() || '127.0.0.1',
+        port: p,
+        condition: portCond,
+        pollIntervalSec: 5,
       })
     } else if (template === 'pid' && pidInput.trim()) {
       const pidNum = Number(pidInput.trim())
@@ -199,6 +290,11 @@ export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
       }
     }
 
+    const dependsOn = dependsOnInput
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+
     setSubmitting(true)
     try {
       const res = await wakeupClientStore.sendTaskAction({
@@ -210,6 +306,7 @@ export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
         mode,
         autonomyLevel,
         ...(groupId.trim() ? { groupId: groupId.trim(), groupWaitFor } : {}),
+        ...(dependsOn.length > 0 ? { dependsOn, dependencyPolicy } : {}),
         ...(mode === 'cron' ? { cronExpr: cronExpr.trim() } : { delay: delay.trim() }),
         ...(triggers.length > 0 ? { triggers } : {}),
         ...(progressTracker ? { progressTracker } : {}),
@@ -218,13 +315,51 @@ export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
         setNotice(`创建失败：${res.error || '未知错误'}`)
         return
       }
-      setNotice(`已创建守望任务「${title.trim()}」`)
+      setNotice(pickText(locale, `已创建守望任务「${title.trim()}」`, `Created wakeup task "${title.trim()}"`))
       setTitle('')
       setCheckPlan('')
       setProgressPattern('')
+      setDependsOnInput('')
       setShowCreator(false)
     } finally {
       setSubmitting(false)
+    }
+  }
+
+  const openEditor = (task: WakeupTask): void => {
+    setEditingTaskId(task.id)
+    setEditTitle(task.title)
+    setEditCheckPlan(task.checkPlan)
+    setEditMode(task.mode)
+    setEditDelay(formatDurationSec(task.delaySec))
+    setEditCronExpr(task.cronExpr ?? '0 9 * * 1-5')
+    setEditAutonomy(task.autonomyLevel)
+    setEditMaxWakeups(String(task.maxWakeups))
+  }
+
+  const handleSaveEdit = async (taskId: string): Promise<void> => {
+    setEditSaving(true)
+    setNotice(null)
+    try {
+      const maxW = Number(editMaxWakeups)
+      const res = await wakeupClientStore.sendTaskAction({
+        action: 'update',
+        taskId,
+        title: editTitle.trim(),
+        checkPlan: editCheckPlan.trim(),
+        mode: editMode,
+        ...(editMode === 'cron' ? { cronExpr: editCronExpr.trim() } : { delay: editDelay.trim() }),
+        autonomyLevel: editAutonomy,
+        ...(Number.isInteger(maxW) && maxW >= 1 ? { maxWakeups: maxW } : {}),
+      })
+      if (!res.ok) {
+        setNotice(pickText(locale, `保存修改失败：${res.error || '未知错误'}`, `Update failed: ${res.error || 'unknown error'}`))
+        return
+      }
+      setEditingTaskId(null)
+      setNotice(pickText(locale, '任务配置已更新', 'Task updated'))
+    } finally {
+      setEditSaving(false)
     }
   }
 
@@ -263,14 +398,28 @@ export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
     }
   }
 
-  const handleCopyWebhook = async (task: WakeupTask): Promise<void> => {
-    const url = resolveLoopbackWebhookUrl(
-      `${HOOK_PATH}?taskId=${encodeURIComponent(task.id)}&token=${encodeURIComponent(task.webhookToken)}`,
+  const handleCopySignalCmd = async (task: WakeupTask): Promise<void> => {
+    const dir = snap.inboxDir || '~/.dsh/dsh-wakeup/inbox'
+    const sep = dir.includes('\\') ? '\\' : '/'
+    const filePath = `${dir.replace(/[\\/]+$/, '')}${sep}${task.id}.${task.webhookToken}.json`
+    const cmd = dir.includes('\\')
+      ? `Set-Content -Path "${filePath}" -Value '{"summary":"任务已完成","metrics":{"status":"done"}}' -Encoding UTF8`
+      : `printf '{"summary":"done","metrics":{"status":"done"}}' > "${filePath}"`
+    const ok = await copyText(cmd)
+    setNotice(
+      ok
+        ? pickText(locale, '已复制本地零端口信号触发命令到剪贴板', 'Copied local signal trigger command to clipboard')
+        : `${pickText(locale, '信号文件：', 'Signal file: ')}${filePath}`,
     )
-    const curl = `curl -X POST "${url}" -H "Content-Type: application/json" -d '{"summary":"任务完成","metrics":{"status":"done"}}'`
-    const ok = await copyText(curl)
-    setNotice(ok ? '已复制 Webhook curl 命令到剪贴板' : `Webhook 地址：${url}`)
   }
+
+  const activeCount = visibleTasks.filter((t) => t.status === 'armed' || t.status === 'waking' || t.status === 'waiting_group').length
+  const waitingDepsCount = visibleTasks.filter((t) => t.status === 'waiting_deps').length
+  const completedCount = visibleTasks.filter((t) => t.status === 'completed').length
+  const probeInterceptCount = visibleTasks.reduce(
+    (sum, t) => sum + t.history.filter((h) => h.kind === 'fired' && h.triggerKind && PROBE_TRIGGER_KINDS.has(h.triggerKind)).length,
+    0,
+  )
 
   return (
     <div className="dw-root">
@@ -316,7 +465,7 @@ export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
             className="dw-pill"
             onClick={() => void wakeupClientStore.refresh()}
           >
-            刷新
+            {pickText(locale, '刷新', 'Refresh')}
           </button>
           <button
             type="button"
@@ -324,13 +473,30 @@ export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
             onClick={() =>
               void runAction(
                 { action: 'clear_terminal', ...(scope === 'session' && sessionId ? { sessionId } : {}) },
-                '已清理历史记录',
+                pickText(locale, '已清理历史记录', 'Cleared archived tasks'),
               )
             }
           >
-            清理历史
+            {pickText(locale, '清理历史', 'Clear')}
           </button>
         </div>
+      </div>
+
+      <div className="dw-stats-bar">
+        <span className="dw-stat-item">
+          {pickText(locale, '活跃', 'Active')} <span className="dw-stat-val">{activeCount}</span>
+        </span>
+        {waitingDepsCount > 0 && (
+          <span className="dw-stat-item">
+            {pickText(locale, '待依赖', 'Pending Deps')} <span className="dw-stat-val">{waitingDepsCount}</span>
+          </span>
+        )}
+        <span className="dw-stat-item">
+          {pickText(locale, '已完成', 'Completed')} <span className="dw-stat-val">{completedCount}</span>
+        </span>
+        <span className="dw-stat-item" title={pickText(locale, '由零 Token 探针或本地信号提前触发的唤醒次数', 'Early wakeups triggered by zero-token probes or local signals')}>
+          {pickText(locale, '探针提前拦截', 'Probe Hits')} <span className="dw-stat-val">{probeInterceptCount}</span>
+        </span>
       </div>
 
       {showCreator && (
@@ -338,11 +504,13 @@ export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
           <div className="dw-template-bar">
             {(
               [
-                ['reminder', '定时提醒'],
-                ['cron', 'Cron 巡检'],
-                ['http', 'HTTP 监控'],
-                ['pid', '进程退出'],
-                ['log', '日志关键字'],
+                ['reminder', pickText(locale, '定时提醒', 'Reminder')],
+                ['cron', pickText(locale, 'Cron 巡检', 'Cron')],
+                ['http', pickText(locale, 'HTTP 监控', 'HTTP')],
+                ['github_ci', 'GitHub CI'],
+                ['port', pickText(locale, 'TCP 端口', 'TCP Port')],
+                ['pid', pickText(locale, '进程退出', 'PID Exit')],
+                ['log', pickText(locale, '日志关键字', 'Log Pattern')],
               ] as const
             ).map(([id, label]) => (
               <button
@@ -422,7 +590,7 @@ export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
               )}
             </div>
 
-            {template === 'http' && (
+            {(template === 'http' || template === 'github_ci') && (
               <>
                 <input
                   type="text"
@@ -458,6 +626,37 @@ export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
                   <span>响应内容或状态码发生变化时提前唤醒</span>
                 </label>
               </>
+            )}
+
+            {template === 'port' && (
+              <div className="dw-form-row">
+                <input
+                  type="text"
+                  className="dw-input"
+                  style={{ flex: 1 }}
+                  placeholder="主机地址（默认 127.0.0.1）"
+                  value={portHost}
+                  onChange={(e) => setPortHost(e.target.value)}
+                />
+                <input
+                  type="number"
+                  className="dw-input"
+                  style={{ width: 96 }}
+                  placeholder="端口"
+                  min={1}
+                  max={65535}
+                  value={portNum}
+                  onChange={(e) => setPortNum(e.target.value)}
+                />
+                <select
+                  className="dw-select"
+                  value={portCond}
+                  onChange={(e) => setPortCond(e.target.value as 'open' | 'closed')}
+                >
+                  <option value="open">端口开放就绪</option>
+                  <option value="closed">端口关闭断开</option>
+                </select>
+              </div>
             )}
 
             {template === 'pid' && (
@@ -542,6 +741,28 @@ export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
               )}
             </div>
 
+            <div className="dw-form-row">
+              <input
+                type="text"
+                className="dw-input"
+                style={{ flex: 1 }}
+                placeholder={pickText(locale, '可选前置依赖任务 ID（逗号分隔，DAG 链式编排）', 'Optional upstream task IDs (comma-separated DAG dependsOn)')}
+                value={dependsOnInput}
+                onChange={(e) => setDependsOnInput(e.target.value)}
+              />
+              {dependsOnInput.trim() && (
+                <select
+                  className="dw-select"
+                  value={dependencyPolicy}
+                  onChange={(e) => setDependencyPolicy(e.target.value as DependencyPolicy)}
+                >
+                  <option value="all_succeeded">前置全成功激活</option>
+                  <option value="all_completed">前置全终态激活</option>
+                  <option value="any_failed">任一失败时补救</option>
+                </select>
+              )}
+            </div>
+
             <div className="dw-form-row" style={{ justifyContent: 'flex-end' }}>
               <button type="button" className="dw-btn" onClick={() => setShowCreator(false)}>
                 取消
@@ -609,6 +830,11 @@ export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
                   {task.groupId && (
                     <span className="dw-chip dw-chip-group">
                       组:{task.groupId} ({task.groupWaitFor === 'all' ? '全员汇合' : '独立'})
+                    </span>
+                  )}
+                  {task.dependsOn && task.dependsOn.length > 0 && (
+                    <span className="dw-chip">
+                      {pickText(locale, '依赖', 'Deps')}: {task.dependsOn.join(', ')} ({task.dependencyPolicy ?? 'all_succeeded'})
                     </span>
                   )}
                   {task.consecutiveNoProgress >= 2 && (
@@ -713,17 +939,26 @@ export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
                     <button
                       type="button"
                       className="dw-btn"
+                      onClick={() => (editingTaskId === task.id ? setEditingTaskId(null) : openEditor(task))}
+                    >
+                      {editingTaskId === task.id ? pickText(locale, '取消编辑', 'Close Edit') : pickText(locale, '编辑', 'Edit')}
+                    </button>
+                  )}
+                  {!isTerminal && (
+                    <button
+                      type="button"
+                      className="dw-btn"
                       onClick={() => void runAction({ action: 'cancel', taskId: task.id })}
                     >
-                      取消
+                      {pickText(locale, '取消', 'Cancel')}
                     </button>
                   )}
                   <button
                     type="button"
                     className="dw-btn"
-                    onClick={() => void handleCopyWebhook(task)}
+                    onClick={() => void handleCopySignalCmd(task)}
                   >
-                    复制 Webhook
+                    {pickText(locale, '复制信号命令', 'Copy Signal Cmd')}
                   </button>
                   <button
                     type="button"
@@ -740,6 +975,84 @@ export function WakeupPanel({ sessionId }: WakeupPanelProps): ReactNode {
                     {isOpen ? '收起详情' : '详情与记录'}
                   </button>
                 </div>
+
+                {editingTaskId === task.id && (
+                  <div className="dw-editor">
+                    <input
+                      type="text"
+                      className="dw-input-full"
+                      value={editTitle}
+                      onChange={(e) => setEditTitle(e.target.value)}
+                      placeholder={pickText(locale, '任务标题', 'Task title')}
+                    />
+                    <textarea
+                      className="dw-textarea"
+                      value={editCheckPlan}
+                      onChange={(e) => setEditCheckPlan(e.target.value)}
+                      placeholder={pickText(locale, '醒来检查计划', 'Check plan')}
+                    />
+                    <div className="dw-form-row">
+                      <select
+                        className="dw-select"
+                        value={editMode}
+                        onChange={(e) => setEditMode(e.target.value as ScheduleMode)}
+                      >
+                        <option value="once">once</option>
+                        <option value="cron">cron</option>
+                        <option value="interval">interval</option>
+                        <option value="backoff">backoff</option>
+                      </select>
+                      {editMode === 'cron' ? (
+                        <input
+                          type="text"
+                          className="dw-input"
+                          style={{ flex: 1 }}
+                          value={editCronExpr}
+                          onChange={(e) => setEditCronExpr(e.target.value)}
+                          placeholder="0 9 * * 1-5"
+                        />
+                      ) : (
+                        <input
+                          type="text"
+                          className="dw-input"
+                          style={{ flex: 1 }}
+                          value={editDelay}
+                          onChange={(e) => setEditDelay(e.target.value)}
+                          placeholder="15m"
+                        />
+                      )}
+                    </div>
+                    <div className="dw-form-row">
+                      <select
+                        className="dw-select"
+                        value={editAutonomy}
+                        onChange={(e) => setEditAutonomy(e.target.value as AutonomyLevel)}
+                      >
+                        <option value="observe_only">{AUTONOMY_LABELS.observe_only}</option>
+                        <option value="auto_recover">{AUTONOMY_LABELS.auto_recover}</option>
+                        <option value="full_auto">{AUTONOMY_LABELS.full_auto}</option>
+                      </select>
+                      <input
+                        type="number"
+                        className="dw-input"
+                        style={{ width: 84 }}
+                        min={1}
+                        max={500}
+                        value={editMaxWakeups}
+                        onChange={(e) => setEditMaxWakeups(e.target.value)}
+                        title={pickText(locale, '最大唤醒轮次', 'Max wakeups')}
+                      />
+                      <button
+                        type="button"
+                        className="dw-btn dw-btn-primary"
+                        disabled={editSaving}
+                        onClick={() => void handleSaveEdit(task.id)}
+                      >
+                        {editSaving ? pickText(locale, '保存中...', 'Saving...') : pickText(locale, '保存修改', 'Save')}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {isOpen && (
                   <div className="dw-details">

@@ -23,12 +23,14 @@ whenToUse: 当任务需要等待一段时间、等待外部状态/进程/日志/
 
 在设定定时保底的同时，尽量挂载 `triggers`（Host 端本地轻量检测，不消耗任何模型 Token），条件命中瞬间提前叫醒你：
 - **HTTP / API 轮询 (`http_poll`)**：监控 CI/业务接口状态码（`statusIn` / `statusNotIn`）、响应正则、`jsonPath` 字段或内容变更（`triggerOnChange: true`）。
+- **TCP 端口监控 (`port_watch`)**：监控本地或内网 TCP 服务端口变为开放就绪（`condition: "open"`）或关闭断开（`condition: "closed"`）。
 - **本机进程存活 (`pid`)**：监控后台构建/下载/脚本进程，进程退出瞬间唤醒。
 - **日志正则 (`log_pattern`)**：增量扫描指定日志文件尾部（支持 `%TEMP%`、`$HOME`、`~/` 展开），命中报错或完成关键字立刻唤醒并附带上下文。
 - **静默卡死检测 (`stall_detect`)**：目标日志/输出文件超过 `stallForSec` 秒无写入增长时提前唤醒排查死锁。
 - **文件产物监控 (`file_watch`)**：检测目标产物 `exists` / `modified` / `removed`。
-- **轻量命令探针 (`command`)**：低频执行极简检查命令（如检查远端作业、队列长度或端口状态）。
-- **本机 Webhook 回调**：利用 `wakeup_schedule` 返回的 `POST /api/dsh-wakeup/hook?taskId=...&token=...`，让外部脚本在结束或异常时毫秒级唤醒。
+- **轻量命令探针 (`command`)**：低频执行极简检查命令（如检查远端作业、队列长度或服务状态）。
+- **零端口本地信号收件箱**：利用 `wakeup_schedule` 返回的 `inboxSignalFile` 路径，外部脚本只需写入一行 JSON 到该文件即可毫秒级提前唤醒（零匿名端口暴露）。
+- **DAG 链式依赖编排 (`dependsOn` + `dependencyPolicy`)**：下游任务可声明前置任务 ID 列表（`all_succeeded` / `all_completed` / `any_failed` 补救），前置满足自动激活并注入前置结论汇总。
 - **零 Token 进度条、趋势曲线与动态 ETA (`progressTracker`)**：对带进度百分比/步数或数值指标的日志/接口，可附带 `progressTracker`（如 `{ source: "log_file", path: "...", progressPattern: "step (\\d+)/(\\d+)", metricPatterns: { loss: "loss=([\\d.]+)" }, adaptiveEta: true }`），面板实时绘制进度条与迷你折线图，并按实时速率自动纠偏唤醒点。
 
 ## 跨轮检查点、权限边界与多任务编排
