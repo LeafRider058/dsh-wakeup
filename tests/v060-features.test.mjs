@@ -445,9 +445,9 @@ test('ntfy Actions header signs 3 remote buttons and NtfyRemoteListener verifies
   listener.dispose()
 })
 
-test('marketplace assets exist and package.json metadata matches v0.6.0', () => {
+test('marketplace assets exist and package.json metadata matches current release', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.version, '0.6.0')
+  assert.equal(pkg.version, '0.6.1')
   assert.equal(pkg.icon, 'assets/icon.png')
   assert.equal(existsSync(new URL('../assets/icon.png', import.meta.url)), true)
 

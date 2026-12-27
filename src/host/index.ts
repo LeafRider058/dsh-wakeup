@@ -402,8 +402,19 @@ export function apply(ctx: HostContextLike, opts?: { readonly storageDir?: strin
     connectionRef ?? safeGetService<ConnectionTrustLike>('connection', () => ctx.connection)
 
   const getWebhookBaseUrl = (): string | undefined => {
-    const raw = ctx.webServer?.origin || ctx.webServer?.baseUrl
-    return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined
+    try {
+      const origin = ctx.webServer?.origin
+      if (typeof origin === 'string' && origin.trim()) return origin.trim()
+    } catch {
+      // DSH 0.4.x throws when reading `webServer.origin` before the listener binds a port
+    }
+    try {
+      const baseUrl = ctx.webServer?.baseUrl
+      if (typeof baseUrl === 'string' && baseUrl.trim()) return baseUrl.trim()
+    } catch {
+      // ignore
+    }
+    return undefined
   }
 
   // 1. REST API: GET /api/dsh-wakeup/status

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { WakeupDispatcher, buildWakeupPrompt } from '../src/host/dispatcher.ts'
+import { WakeupDispatcher, buildWakeupPrompt, isInboxBusy } from '../src/host/dispatcher.ts'
 import { WakeupScheduler } from '../src/host/scheduler.ts'
 import { WakeupStore } from '../src/host/store.ts'
 
@@ -225,4 +225,23 @@ test('dispatcher falls back to cold-session typertGateway session/prompt and blo
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('isInboxBusy detects DSH 0.4.x boolean hasPending getter and nextTurn/nextStep arrays', () => {
+  assert.equal(isInboxBusy({ inbox: { hasPending: true } }), true)
+  assert.equal(
+    isInboxBusy({
+      inbox: {
+        get hasPending() {
+          return true
+        },
+      },
+    }),
+    true,
+  )
+  assert.equal(isInboxBusy({ inbox: { hasPending: false, nextTurn: [{}], nextStep: [] } }), true)
+  assert.equal(isInboxBusy({ inbox: { hasPending: false, nextTurn: [], nextStep: [{}] } }), true)
+  assert.equal(isInboxBusy({ inbox: { hasPending: false, nextTurn: [], nextStep: [] } }), false)
+  assert.equal(isInboxBusy({ inbox: { hasPending: () => true } }), true)
+  assert.equal(isInboxBusy({ inbox: { hasPending: () => false } }), false)
 })

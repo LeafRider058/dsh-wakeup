@@ -192,6 +192,7 @@ export function apply(ctx: ClientContextLike): void {
                 id: 'dsh-wakeup-header-badge',
                 order: 35,
                 label: '任务守望',
+                inject: (sessionId: string) => ({ sessionId }),
               },
               (props?: { readonly sessionId?: string }) => (
                 <WakeupHeaderBadge

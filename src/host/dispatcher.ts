@@ -6,7 +6,9 @@ import { SOURCE_KIND, type MetricSnapshot, type TriggerEvidence, type WakeupTask
 import type { DeliveryOutcome, WakeupScheduler } from './scheduler.ts'
 
 export interface AgentInboxLike {
-  hasPending?(): boolean
+  readonly hasPending?: boolean | (() => boolean)
+  readonly nextTurn?: readonly unknown[]
+  readonly nextStep?: readonly unknown[]
   readonly size?: number
   readonly length?: number
 }
@@ -113,7 +115,10 @@ export function isInboxBusy(agent: AgentLike): boolean {
   const inbox = agent.inbox
   if (!inbox || typeof inbox !== 'object') return false
   try {
+    if (inbox.hasPending === true) return true
     if (typeof inbox.hasPending === 'function' && inbox.hasPending() === true) return true
+    if (Array.isArray(inbox.nextTurn) && inbox.nextTurn.length > 0) return true
+    if (Array.isArray(inbox.nextStep) && inbox.nextStep.length > 0) return true
     if (typeof inbox.size === 'number' && inbox.size > 0) return true
     if (typeof inbox.length === 'number' && inbox.length > 0) return true
   } catch {
